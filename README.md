@@ -44,15 +44,18 @@ public static String call(String component, String operation, String payload) th
 }
 ```
 
-`CallTracing` her çağrıda:
+Nasıl çalışır:
 
-1. Hedef component için `SERVER` (entry) span açar ve `service` etiketine component adını yazar.
-2. Çağıran başka bir component ise önce bir `CLIENT` (exit) span açar. Servisler arası ilişki buradan oluşur.
+1. `CallTracing`, hedef component için `SERVER` (entry) span açar.
+2. Çağıran başka bir component ise önce, çağırana ait bir `CLIENT` (exit) span açar. Servisler arası ilişki buradan oluşur.
+3. OpenTelemetry'de `service.name` normalde process başına tektir. `Telemetry`, span'i gönderirken bu değeri span'in ait olduğu component'in adıyla değiştirir. Böylece tek JVM'den birden fazla servis çıkar.
+
+`service.name` OpenTelemetry'nin standart servis alanıdır; belirli bir izleme aracına özel etiket kullanılmaz.
 
 | Dosya | Görevi |
 |---|---|
 | `CallTracing.java` | **Referans alınacak dosya.** Span'leri açar, thread pool'u sarar. |
-| `Telemetry.java` | **Referans alınacak dosya.** OpenTelemetry SDK'sını uygulama içinde başlatır. |
+| `Telemetry.java` | **Referans alınacak dosya.** OpenTelemetry SDK'sını uygulama içinde başlatır, `service.name` değerini component'e göre ayarlar. |
 | `ComponentCaller.java` | Tek satırlık kullanım örneği. |
 | `components/` | İş akışları ve iç servisler. Span kodu içermez. |
 | `TcpServer.java`, `LoadClient.java` | TCP server ve yük üreten client. |
@@ -64,21 +67,12 @@ JDK 17 ile, harici agent olmadan, mod başına 45 saniye. Uygulamanın OTLP ile 
 | `APP_TRACE_MODE` | Span | Servis | Anlamı |
 |---|---|---|---|
 | `none` | 0 | 0 | İzleme kapalı |
-| `single` | 12.768 | 1 | Span var, hepsi tek servis |
-| `service` (varsayılan) | 13.160 | 126 | 26 iç servisin tamamı + o sürede çağrılan 100 CMP |
+| `single` | 12.893 | 1 | Span var, hepsi tek servis |
+| `service` (varsayılan) | 12.910 | 135 | 26 iç servisin tamamı + o sürede çağrılan 109 CMP |
 
 `service` modunda iç servisler arasında 34 farklı çağrı ilişkisi oluştu. Üst span'i eksik kayıt yok.
 
-> Servis sayısı, span'lerdeki `service` etiketinden hesaplandı; bir izleme aracının arayüzünden alınmadı.
-
-### Servis adı izleme aracında nasıl görünür?
-
-Bütün span'ler aynı process'ten çıktığı için OpenTelemetry'nin standart `service.name` değeri hepsinde aynıdır (`demo-app`). Component adı, span üzerindeki `service` etiketindedir.
-
-- Aracınız servis adını span etiketinden alabiliyorsa her component ayrı servis olarak görünür.
-- Aracınız yalnızca `service.name` değerine bakıyorsa component'ler tek servis altında kalır; `service` etiketine göre filtreleyip gruplayabilirsiniz.
-
-Aracınız farklı bir etiket adı bekliyorsa `APP_SERVICE_TAG` ortam değişkeniyle kod değiştirmeden ayarlayın.
+> Servis sayısı, gönderilen verideki farklı `service.name` değerlerinden hesaplandı.
 
 ## Çalıştırma
 
@@ -102,7 +96,7 @@ Varsayılan ayarlar `Telemetry.java` içindedir ve `-D` ile değiştirilebilir:
 
 | Parametre | Varsayılan |
 |---|---|
-| `otel.service.name` | `demo-app` |
+| `otel.service.name` | `demo-app` (`single` modunda ve component'e ait olmayan span'lerde kullanılır) |
 | `otel.exporter.otlp.endpoint` | `http://localhost:4318` |
 | `otel.exporter.otlp.protocol` | `http/protobuf` |
 

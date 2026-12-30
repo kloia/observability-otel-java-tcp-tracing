@@ -1,5 +1,6 @@
 package com.example.demo.components;
 
+import com.example.demo.CallTracing;
 import com.example.demo.ComponentCaller;
 
 import java.util.concurrent.ExecutorService;
@@ -7,11 +8,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 
 final class Support {
-    static final ExecutorService POOL = Executors.newFixedThreadPool(8, r -> {
+    static final ExecutorService POOL = CallTracing.wrap(Executors.newFixedThreadPool(8, r -> {
         Thread t = new Thread(r, "app-async");
         t.setDaemon(true);
         return t;
-    });
+    }));
 
     private Support() {}
 

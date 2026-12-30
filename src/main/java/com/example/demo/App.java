@@ -14,6 +14,7 @@ public final class App {
         String host = System.getProperty("app.host", "localhost");
 
         if (!role.equals("client")) {
+            Telemetry.start(); // ilk istekten once
             AllComponents.registerAll();
             new TcpServer(port).start();
             System.out.println("TCP server hazir, port=" + port);

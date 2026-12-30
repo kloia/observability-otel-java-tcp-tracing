@@ -1,7 +1,6 @@
 target/
 *.class
 *.log
-opentelemetry-javaagent*.jar
 .idea/
 *.iml
 .vscode/

@@ -5,7 +5,10 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
+
+import java.util.concurrent.ExecutorService;
 
 /**
  * ComponentCaller.call() icin OpenTelemetry sarmalayicisi. Uygulamaya eklenecek tek dosya budur.
@@ -13,7 +16,7 @@ import io.opentelemetry.context.Scope;
  * Kullanim (ComponentCaller.call icinde):
  *   return CallTracing.trace(componentAdi, operasyon, () -> mevcutKod(...));
  *
- * OTel Java agent takili degilse hicbir sey yapmaz, sadece mevcut kodu calistirir.
+ * Telemetry.start() cagrilmadiysa span uretmez, sadece mevcut kodu calistirir.
  */
 public final class CallTracing {
 
@@ -54,6 +57,14 @@ public final class CallTracing {
         // entry, run() icinde baslatildigi icin exit'in altina baglanir.
         SpanBuilder exit = span("call " + name, SpanKind.CLIENT).setAttribute("app.target", name);
         return run(exit, () -> run(entry, call));
+    }
+
+    /**
+     * Baska thread'e verilen islerin ayni trace icinde kalmasi icin thread pool'u sarar.
+     * Component cagrisi yapan her pool bir kez bununla sarilmalidir.
+     */
+    public static ExecutorService wrap(ExecutorService executor) {
+        return Context.taskWrapping(executor);
     }
 
     private static <T, E extends Exception> T run(SpanBuilder builder, Call<T, E> call) throws E {

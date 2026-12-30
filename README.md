@@ -1,42 +1,50 @@
-# OpenTelemetry ile tek process içindeki işlemleri ayrı servisler olarak izleme
+# Trace in-process components as separate services with OpenTelemetry
 
-Ham TCP ile çalışan bir Java uygulamasında, aynı process içindeki her component'i kendi servis adıyla izlemek için referans uygulama (Java 17).
+[Türkçe](README.tr.md)
 
-## Problem
+A reference application (Java 17) that shows how to trace each component inside a single JVM under its own service name, in an application that talks raw TCP.
 
-- Uygulama ham TCP ile çalışıyor, HTTP yok.
-- Bütün istekler tek JVM'de, ortak `ComponentCaller.call()` metodundan geçiyor.
-- Bu metot yüzlerce farklı component'i çağırıyor, component'ler de birbirini çağırabiliyor.
-- Dışarıdan bakınca hepsi tek servis görünüyor; hangi component'in yavaş veya hatalı olduğu anlaşılmıyor.
-- İstenen: her component'i kendi çağrı sayısı, süresi, hatası ve ilişkileriyle ayrı servis olarak görmek.
+## The problem
 
-Bu repo aynı yapıyı küçük ölçekte yeniden kurar (226 component) ve çözümü gösterir.
+- The application uses raw TCP, not HTTP.
+- All requests run in one JVM and go through a shared `ComponentCaller.call()` method.
+- That method calls hundreds of different components, and components can call each other.
+- From the outside everything looks like one service, so you cannot tell which component is slow or failing.
+- The goal is to see each component as a separate service with its own call count, latency, errors and dependencies.
 
-## Senaryo: 5 iş akışı, 26 iç servis
+This repository rebuilds that structure on a small scale (226 components) and shows a solution.
 
-Her TCP isteği aynı `ComponentCaller.call()` metodundan girer, farklı bir akışa gider.
+## Scenario: 5 flows, 26 internal services
 
-| TCP isteği | Çağrılan iç servisler |
+Every TCP request enters through the same `ComponentCaller.call()` method and follows a different flow.
+
+| TCP request | Internal services called |
 |---|---|
 | `ORDER\|create` | CUSTOMER, PRICING, STOCK, PAYMENT (-> FRAUD, LEDGER), SHIPPING, NOTIFY |
 | `ORDER\|cancel` | STOCK, PAYMENT (-> LEDGER) |
-| `TRANSFER\|send` | LIMIT, FRAUD, ACCOUNT, FX (dövizse), LEDGER, AUDIT, NOTIFY |
+| `TRANSFER\|send` | LIMIT, FRAUD, ACCOUNT, FX (foreign currency only), LEDGER, AUDIT, NOTIFY |
 | `LOAN\|apply` | CUSTOMER, CREDIT_SCORE (-> BUREAU), RISK, LOAN_PLAN, DOCUMENT, AUDIT |
 | `CARD\|authorize` | CARD_VAULT, LIMIT, FRAUD, ACCOUNT, LEDGER, POINTS |
-| `REPORT\|daily` | LEDGER, ACCOUNT, STOCK (paralel), EXPORT, ARCHIVE, NOTIFY |
-| `CMP_001` ... `CMP_200` | Yüzlerce component'i temsil eden basit birimler |
+| `REPORT\|daily` | LEDGER, ACCOUNT, STOCK (in parallel), EXPORT, ARCHIVE, NOTIFY |
+| `CMP_001` ... `CMP_200` | Simple units that stand in for hundreds of components |
 
-Farklı durumlar özellikle eklendi:
+The demo includes these cases on purpose:
 
-- **Ortak servisler:** FRAUD, LEDGER ve ACCOUNT birden fazla akıştan çağrılır.
-- **Yavaş servis:** BUREAU 120-300 ms sürer.
-- **Hatalar:** limit aşımı, stok yetersizliği, şüpheli işlem. Hata, onu çağıran servislerde de görünür.
-- **Farklı thread:** NOTIFY arka planda, REPORT sorguları paralel çalışır.
-- **Aynı serviste birden fazla operasyon:** ACCOUNT için debit, credit, summary.
+- **Shared services:** FRAUD, LEDGER and ACCOUNT are called from more than one flow.
+- **A slow service:** BUREAU takes 120-300 ms.
+- **Errors:** limit exceeded, out of stock, suspicious transaction. An error also shows up in the services that called the failing one.
+- **Other threads:** NOTIFY runs in the background and the REPORT queries run in parallel.
+- **Several operations in one service:** ACCOUNT has debit, credit and summary.
 
-## Çözüm
+## The solution
 
-Harici OpenTelemetry agent'ı yoktur; SDK uygulamanın içindedir. Component'lere dokunulmaz. Ortak noktaya tek satır eklenir:
+There is no external OpenTelemetry agent; the SDK runs inside the application. The business code of the components does not change. Three additions are enough:
+
+- A `Telemetry.start()` call at startup
+- One line in the shared `call()` method
+- Wrapping the thread pools that call components
+
+The line in the shared method:
 
 ```java
 public static String call(String component, String operation, String payload) throws Exception {
@@ -44,105 +52,107 @@ public static String call(String component, String operation, String payload) th
 }
 ```
 
-Nasıl çalışır:
+How it works:
 
-1. `CallTracing`, hedef component için `SERVER` (entry) span açar.
-2. Çağıran başka bir component ise önce, çağırana ait bir `CLIENT` (exit) span açar. Servisler arası ilişki buradan oluşur.
-3. OpenTelemetry'de `service.name` normalde process başına tektir. `Telemetry`, span'i gönderirken bu değeri span'in ait olduğu component'in adıyla değiştirir. Böylece tek JVM'den birden fazla servis çıkar.
+1. `CallTracing` opens a `SERVER` (entry) span for the target component.
+2. If the caller is another component, it first opens a `CLIENT` (exit) span that belongs to the caller. This creates the dependency between services.
+3. In OpenTelemetry, `service.name` is normally set once per process. `Telemetry` replaces it at export time with the name of the component that owns the span, so one JVM reports many services.
 
-`service.name` OpenTelemetry'nin standart servis alanıdır; belirli bir izleme aracına özel etiket kullanılmaz.
+`service.name` is the standard OpenTelemetry service attribute. No vendor-specific tag is used.
 
-| Dosya | Görevi |
+| File | Purpose |
 |---|---|
-| `CallTracing.java` | **Referans alınacak dosya.** Span'leri açar, thread pool'u sarar. |
-| `Telemetry.java` | **Referans alınacak dosya.** OpenTelemetry SDK'sını uygulama içinde başlatır, `service.name` değerini component'e göre ayarlar. |
-| `ComponentCaller.java` | Tek satırlık kullanım örneği. |
-| `components/` | İş akışları ve iç servisler. Span kodu içermez. |
-| `TcpServer.java`, `LoadClient.java` | TCP server ve yük üreten client. |
+| `CallTracing.java` | **Use this as a reference.** Opens the spans and wraps thread pools. |
+| `Telemetry.java` | **Use this as a reference.** Starts the OpenTelemetry SDK and sets `service.name` per component. |
+| `ComponentCaller.java` | Shows the one-line usage. |
+| `components/` | Flows and internal services. Contains no span code. |
+| `TcpServer.java`, `LoadClient.java` | TCP server and load-generating client. |
 
-## Test sonucu
+## Test results
 
-JDK 17 ile, harici agent olmadan, mod başına 45 saniye. Uygulamanın OTLP ile gönderdiği span'ler yakalanıp sayıldı.
+Run on JDK 17 without an external agent, 45 seconds per mode. The spans the application sent over OTLP were captured and counted.
 
-| `APP_TRACE_MODE` | Span | Servis | Anlamı |
+| `APP_TRACE_MODE` | Spans | Services | Meaning |
 |---|---|---|---|
-| `none` | 0 | 0 | İzleme kapalı |
-| `single` | 12.893 | 1 | Span var, hepsi tek servis |
-| `service` (varsayılan) | 12.910 | 135 | 26 iç servisin tamamı + o sürede çağrılan 109 CMP |
+| `none` | 0 | 0 | Tracing off |
+| `single` | 12,893 | 1 | Spans exist, all under one service |
+| `service` (default) | 12,910 | 135 | All 26 internal services + the 109 CMP units called in that time |
 
-`service` modunda iç servisler arasında 34 farklı çağrı ilişkisi oluştu. Üst span'i eksik kayıt yok.
+In `service` mode there were 34 distinct dependencies between internal services and no spans with a missing parent.
 
-> Servis sayısı, gönderilen verideki farklı `service.name` değerlerinden hesaplandı.
+> The service count is the number of distinct `service.name` values in the exported data.
 
-## Çalıştırma
+## Running it
 
-**1. OTLP alıcısı.** `http://localhost:4318` adresinde OTLP/HTTP kabul eden bir OpenTelemetry Collector veya izleme aracı çalışıyor olmalı.
+**1. OTLP receiver.** An OpenTelemetry Collector or a tracing backend that accepts OTLP/HTTP must be listening on `http://localhost:4318`.
 
-**2. Derleme**
+**2. Build**
 
 ```
 mvn clean package
 ```
 
-OpenTelemetry kütüphaneleri Maven bağımlılığı olarak gelir ve `target/lib` klasörüne kopyalanır. Ayrıca bir şey indirmek gerekmez. Jar'ı başka yere taşırsanız `lib` klasörünü de yanına koyun.
+The OpenTelemetry libraries come in as Maven dependencies and are copied to `target/lib`. There is nothing else to download. If you move the jar, move the `lib` folder with it.
 
-**3. Başlatma**
+**3. Start**
 
 ```
 java -jar target/otel-single-jvm-services-demo.jar
 ```
 
-Varsayılan ayarlar `Telemetry.java` içindedir ve `-D` ile değiştirilebilir:
+The defaults are in `Telemetry.java` and can be changed with `-D`:
 
-| Parametre | Varsayılan |
+| Property | Default |
 |---|---|
-| `otel.service.name` | `demo-app` (`single` modunda ve component'e ait olmayan span'lerde kullanılır) |
+| `otel.service.name` | `demo-app` (used in `single` mode and for spans that belong to no component) |
 | `otel.exporter.otlp.endpoint` | `http://localhost:4318` |
 | `otel.exporter.otlp.protocol` | `http/protobuf` |
 
-OTLP alıcısı başka makinedeyse `-Dotel.exporter.otlp.endpoint=http://<adres>:4318` ekleyin. Uygulama TCP yükünü kendisi üretir, Ctrl+C ile durur.
+If the OTLP receiver is on another machine, add `-Dotel.exporter.otlp.endpoint=http://<host>:4318`. The application generates its own TCP load; press Ctrl+C to stop it.
 
-Elle istek göndermek için sona `server` ekleyip 9000 portuna satır yazın, örneğin:
+To send requests by hand, append `server` to the command and write lines to port 9000, for example:
 
 ```
 TRANSFER|send|musteri=1;alici=2;tutar=1000;doviz=USD
 ```
 
-**Mod değiştirme**
+The payload keys are in Turkish: `musteri` = customer, `alici` = recipient, `tutar` = amount, `doviz` = currency.
+
+**Switching modes**
 
 - Linux: `export APP_TRACE_MODE=single`
 - Windows cmd: `set APP_TRACE_MODE=single`
 - PowerShell: `$env:APP_TRACE_MODE="single"`
 
-## Kontrol listesi
+## What to check in your backend
 
-- [ ] ORDER, TRANSFER, LOAN, CARD, REPORT ve iç servisler ayrı ayrı görünüyor
-- [ ] PAYMENT ve FRAUD için çağrı sayısı, süre ve hata oranı ayrı
-- [ ] ORDER -> PAYMENT -> FRAUD ve LOAN -> CREDIT_SCORE -> BUREAU ilişkileri doğru
-- [ ] FRAUD hem PAYMENT, hem TRANSFER, hem CARD tarafından çağrılıyor görünüyor
-- [ ] BUREAU en yavaş servislerden biri olarak öne çıkıyor
-- [ ] NOTIFY aynı trace içinde
+- [ ] ORDER, TRANSFER, LOAN, CARD, REPORT and the internal services appear separately
+- [ ] PAYMENT and FRAUD have their own call count, latency and error rate
+- [ ] The chains ORDER -> PAYMENT -> FRAUD and LOAN -> CREDIT_SCORE -> BUREAU are correct
+- [ ] FRAUD is called by PAYMENT, TRANSFER and CARD
+- [ ] BUREAU stands out as one of the slowest services
+- [ ] NOTIFY is part of the same trace
 
-## Kendi uygulamanıza ekleme
+## Adding it to your own application
 
-1. `pom.xml` içindeki OpenTelemetry BOM'unu ve üç bağımlılığı ekleyin: `opentelemetry-api`, `opentelemetry-sdk-extension-autoconfigure`, `opentelemetry-exporter-otlp`.
-2. `CallTracing.java` ve `Telemetry.java` dosyalarını kopyalayın, paket adını değiştirin.
-3. Uygulama açılırken, ilk istekten önce bir kez `Telemetry.start()` çağırın.
-4. `ComponentCaller.call()` içindeki mevcut kodu ayrı bir metoda taşıyıp `CallTracing.trace(...)` ile sarın.
-5. Component çağrısı yapan thread pool'ları sarın: `CallTracing.wrap(Executors.newFixedThreadPool(8))`.
+1. Add the OpenTelemetry BOM and the three dependencies from `pom.xml`: `opentelemetry-api`, `opentelemetry-sdk-extension-autoconfigure`, `opentelemetry-exporter-otlp`.
+2. Copy `CallTracing.java` and `Telemetry.java` and change the package name.
+3. Call `Telemetry.start()` once at startup, before the first request.
+4. Move the existing body of your shared call method into a separate method and wrap it with `CallTracing.trace(...)`.
+5. Wrap the thread pools that call components: `CallTracing.wrap(Executors.newFixedThreadPool(8))`.
 
-SDK başlatılamazsa veya OTLP alıcısına ulaşılamazsa uygulama çalışmaya devam eder; loga hata yazılır, o sırada gönderilemeyen span'ler kaybolur.
+If the SDK cannot start or the OTLP receiver is unreachable, the application keeps running. An error is logged and the spans that could not be sent are lost.
 
-Dikkat edilecekler:
+Things to watch for:
 
-- **Component adı sabit olmalı.** İçinde işlem veya müşteri numarası olursa her değer yeni bir servis olur.
-- **Hata dönüş koduyla bildiriliyorsa** başarılı görünür. Yalnızca exception'lar hata sayılır; dönüş kodu ayrıca kontrol edilmeli.
-- **Thread geçişi:** Sarılmayan bir pool'da çalışan çağrı ayrı bir trace olarak görünür ve çağıranla ilişkisi kopar. `new Thread(...)` için `Context.current().wrap(runnable)` kullanın.
-- **Otomatik izleme yok:** JDBC, Kafka, HTTP client gibi çağrılar kendiliğinden görünmez; yalnızca `CallTracing` ile sarılan çağrılar izlenir.
-- **Aynı JVM'de başka bir tracing agent'ı varsa** (OpenTelemetry Java agent dahil) birini kapatın. İki tracer birbirine karışabilir.
-- **Component'e TCP ile gidiliyorsa** (doğrudan Java çağrısı değilse) ilişki kendiliğinden kurulmaz; trace ID'nin mesaj içinde taşınması gerekir. Bu örnekte yoktur.
+- **Component names must be fixed.** If a name contains a transaction or customer number, every value becomes a new service.
+- **Errors reported through return codes look successful.** Only exceptions count as errors, so check return codes separately.
+- **Threads:** a call that runs in an unwrapped pool appears as a separate trace and loses its link to the caller. For `new Thread(...)`, use `Context.current().wrap(runnable)`.
+- **No automatic instrumentation:** JDBC, Kafka and HTTP client calls do not appear by themselves. Only calls wrapped with `CallTracing` are traced.
+- **Another tracing agent in the same JVM** (including the OpenTelemetry Java agent) can interfere. Turn one of them off.
+- **Components reached over TCP** instead of a direct Java call are not linked automatically. The trace ID must travel inside the message, which this demo does not cover.
 
-## Sınırlar
+## Limits
 
-- CPU, heap ve GC component bazında ayrılmaz; JVM ortaktır.
-- Span sayısı hızla artar: başarılı bir sipariş 17, kart provizyonu 13 span üretir (1 giriş + iç çağrı x 2). Canlıya almadan önce gerçek hacimle yük testi yapın.
+- CPU, heap and GC cannot be split per component because the JVM is shared.
+- Span volume grows quickly: a successful order produces 17 spans and a card authorization 13 (1 entry + 2 per internal call). Load-test with real traffic before going to production.

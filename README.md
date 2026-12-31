@@ -1,6 +1,5 @@
 # Trace in-process components as separate services with OpenTelemetry
 
-[Türkçe](README.tr.md)
 
 A reference application (Java 17) that shows how to trace each component inside a single JVM under its own service name, in an application that talks raw TCP.
 
